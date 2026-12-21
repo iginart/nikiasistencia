@@ -15,6 +15,25 @@ async function allowedLocales(admin:any,actor:any){
  return (all||[]).filter((l:any)=>assigned.has(Number(l.id))).map((l:any)=>Number(l.id));
 }
 
+
+async function allowedPercentages(admin:any,userId:number,localId:number,mode:string,profile:unknown){
+ const allowed=new Set<number>([35,40]);
+ if(profile!==null&&profile!==undefined){
+   const value=Number(profile);
+   if(!Number.isFinite(value)||value<40||value>100)throw new Error('Porcentaje inválido en la ficha de la manicura');
+   allowed.add(value);return allowed;
+ }
+ const weekly=mode==='semanal',column=weekly?'porcentaje_base':'porcentaje_normal';
+ const [general,personal]=await Promise.all([
+   weekly?admin.from('comisiones_configuracion').select('porcentaje_base').eq('activo',true).order('id').limit(1):admin.from('comisiones_quincenales_config').select('porcentaje_normal').eq('id',1).limit(1),
+   weekly?admin.from('comisiones_manicura_config').select('porcentaje_base').eq('user_id',userId).eq('local_id',localId).eq('activo',true).limit(1):admin.from('comisiones_quincenales_manicura_config').select('porcentaje_normal').eq('user_id',userId).eq('local_id',localId).limit(1)
+ ]);
+ if(general.error||personal.error)throw(general.error||personal.error);
+ const normal=Number(personal.data?.[0]?.[column]??general.data?.[0]?.[column]??40);
+ if(Number.isFinite(normal)&&normal>=35&&normal<=100)allowed.add(normal);
+ return allowed;
+}
+
 Deno.serve(async req=>{
  if(req.method==='OPTIONS')return new Response('ok',{headers});
  if(req.method!=='POST')return json({ok:false,error:'Método inválido'},405);
@@ -46,8 +65,23 @@ Deno.serve(async req=>{
   if(!['review','reopen','percentage','recovery','prepare','pay','bank'].includes(action))throw new Error('Acción desconocida');
   if(!Number.isSafeInteger(localId)||localId<=0||!Number.isSafeInteger(userId)||userId<=0)throw new Error('Sucursal o manicura inválida');
   if(!allowed.has(localId))return json({ok:false,error:'No tenés permisos para esta sucursal'},403);
-  const [loc,usr]=await Promise.all([admin.from('locales').select('id').eq('id',localId).maybeSingle(),admin.from('users').select('id').eq('id',userId).maybeSingle()]);
+  const [loc,usr]=await Promise.all([admin.from('locales').select('id').eq('id',localId).maybeSingle(),admin.from('users').select('id,porcentaje_comision').eq('id',userId).maybeSingle()]);
   if(loc.error||usr.error||!loc.data||!usr.data)throw new Error('Sucursal o manicura inexistente');
+  if(action==='review'||action==='percentage'){
+    const value=action==='review'?b.snapshot?.pct:b.porcentaje;
+    if(value!==null&&value!==undefined){
+      const percentages=await allowedPercentages(admin,userId,localId,'semanal',usr.data.porcentaje_comision);
+      if(!percentages.has(Number(value)))return json({ok:false,error:'Porcentaje no autorizado en la ficha o configuración de la manicura. Actualizá el cálculo.'},400);
+    }
+  }
+  if(action==='reopen'){
+    if(b.confirmar_eliminar_pago!==true)return json({ok:false,error:'Confirmá la eliminación de los pagos y la reapertura'},400);
+    const {data,error}=await admin.rpc('niki_comisiones_eliminar_pago_reabrir',{
+      p_modalidad:'semanal',p_liquidacion_id:Number(b.liquidacion_id),p_actor_id:actorId,
+      p_local_id:localId,p_user_id:userId,p_desde:desde,p_hasta:hasta,p_periodo:null,p_quincena:null
+    });
+    if(error)throw error;return json(data);
+  }
   // Defensa del servidor: nunca escribir semanal en locales configurados como quincenales.
   const {data:modalidad,error:me}=await admin.from('comisiones_quincenales_locales')
     .select('modalidad,fecha_desde').eq('local_id',localId).maybeSingle();
@@ -94,5 +128,6 @@ Deno.serve(async req=>{
    p_snapshot:b.snapshot??null,p_motivo:b.motivo??null,p_porcentaje:b.porcentaje??null,p_liquidacion_id:b.liquidacion_id??null
   });
   if(error)throw error;return json(data);
- }catch(e){return json({ok:false,error:e instanceof Error?e.message:String(e)},400);}
+ }catch(e){return json({ok:false,error:e instanceof Error?e.message:typeof e==='object'&&e!==null&&'message' in e?String((e as any).message):String(e)},400);}
 });
+
