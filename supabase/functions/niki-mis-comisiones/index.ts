@@ -39,7 +39,7 @@ Deno.serve(async req=>{
   const auth=await session(String(body.session_token||''),secret);const actorId=Number(body.actor_id);
   if(!auth||Number(auth.uid)!==actorId)return json({ok:false,error:'Sesión inválida'},401);
   const admin=createClient(Deno.env.get('SUPABASE_URL')!,Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!,{auth:{persistSession:false}});
-  const {data:user,error:userError}=await admin.from('users').select('id,rol,activo,dato_bancario,local_id,nombre,solo_fin_de_semana').eq('id',actorId).maybeSingle();
+  const {data:user,error:userError}=await admin.from('users').select('id,rol,activo,dato_bancario,local_id,nombre,solo_fin_de_semana,porcentaje_comision').eq('id',actorId).maybeSingle();
   if(userError)throw queryFailure('users',userError);
   if(!user||user.activo===false||user.rol!=='manicura')return json({ok:false,error:'Solo disponible para manicuras'},403);
   const action=String(body.action||'load');
@@ -92,7 +92,7 @@ Deno.serve(async req=>{
   const ownRepairs=(repairs.data||[]).map((r:any)=>({...r,
     manicura_original_id:Number(r.manicura_original_id)===actorId?actorId:null,
     manicura_reparacion_id:Number(r.manicura_reparacion_id)===actorId?actorId:null}));
-  const calculo={persona:{id:actorId,nombre:user.nombre,solo_fin_de_semana:user.solo_fin_de_semana===true,local_id:user.local_id},
+  const calculo={persona:{id:actorId,nombre:user.nombre,solo_fin_de_semana:user.solo_fin_de_semana===true,local_id:user.local_id,porcentaje_comision:user.porcentaje_comision},
     adelantos:advances.data||[],garantias:ownRepairs,historial_laboral:employment.data||[],
     semanal:{general:weekConfig.data?.[0]||null,excepciones:weekExceptions.data||[],porcentajes:weekPct.data||[],recuperaciones:weekRecovery.data||[]},
     quincenal:{general:fortnightConfig.data?.[0]||null,excepciones:fortnightExceptions.data||[],porcentajes:fortnightPct.data||[],recuperaciones:fortnightRecovery.data||[]}};

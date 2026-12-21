@@ -38,6 +38,30 @@ Deno.serve(async req=>{
   const canWrite=['admin','casa_matriz'].includes(user.rol);
 
   const allowed=new Set(await allowedLocales(admin,user));
+  if(action==='save_percentage_profile'){
+    const uid=Number(body.user_id),raw=body.porcentaje_comision;
+    const porcentaje=raw==null||raw===''?null:Number(raw);
+    if(!Number.isSafeInteger(uid)||uid<=0||porcentaje!==null&&(!Number.isFinite(porcentaje)||porcentaje<40||porcentaje>100||Math.abs(porcentaje*100-Math.round(porcentaje*100))>0.000001))
+      return json({ok:false,error:'El porcentaje debe estar entre 40% y 100%, con hasta dos decimales, o vacío para heredar los parámetros'},400);
+    const [target,history]=await Promise.all([
+      admin.from('users').select('id,rol,local_id').eq('id',uid).maybeSingle(),
+      admin.from('manicura_historial_locales').select('local_id,fecha_fin').eq('user_id',uid)
+    ]);
+    if(target.error||history.error)throw(target.error||history.error);
+    if(!target.data)return json({ok:false,error:'Manicura inexistente'},404);
+    if(!['manicura','encargada'].includes(String(target.data.rol))||(target.data.rol==='encargada'&&!(history.data||[]).length))
+      return json({ok:false,error:'El porcentaje de comisión solo se configura para manicuras'},400);
+    const today=new Date().toISOString().slice(0,10);
+    const ids=[...new Set((history.data||[]).filter((h:any)=>!h.fecha_fin||String(h.fecha_fin).slice(0,10)>=today).map((h:any)=>Number(h.local_id)).filter((id:number)=>Number.isSafeInteger(id)&&id>0))];
+    if(!ids.length&&Number(target.data.local_id)>0)ids.push(Number(target.data.local_id));
+    if(user.rol!=='admin'&&(!ids.length||ids.some((id:number)=>!allowed.has(id))))
+      return json({ok:false,error:'No tenés permiso para todas las sucursales vigentes de esta manicura'},403);
+    const {data:updated,error}=await admin.from('users').update({porcentaje_comision:porcentaje}).eq('id',uid).select('id,porcentaje_comision').maybeSingle();
+    if(error)throw error;
+    if(!updated||(updated.porcentaje_comision==null?null:Number(updated.porcentaje_comision))!==porcentaje)
+      return json({ok:false,error:'No se pudo confirmar el porcentaje guardado'},409);
+    return json({ok:true,user_id:uid,porcentaje_comision:updated.porcentaje_comision});
+  }
   // La jornada es GLOBAL por manicura, no una excepción local ni semanal/quincenal.
   // Nunca escribirla con el cliente anon: un UPDATE afectando 0 filas puede parecer exitoso.
   if(action==='save_jornada'){
@@ -118,5 +142,6 @@ Deno.serve(async req=>{
     return json({ok:true});
   }
   return json({ok:false,error:'Acción no admitida'},400);
- }catch(e){return json({ok:false,error:e instanceof Error?e.message:String(e)},400);}
+ }catch(e){return json({ok:false,error:e instanceof Error?e.message:typeof e==='object'&&e!==null&&'message' in e?String((e as any).message):String(e)},400);}
 });
+
