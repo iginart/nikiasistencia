@@ -14659,9 +14659,46 @@ function NikiCommissionConfigModal({modalidad,data,onClose,onSaved,onJornadaSave
   </Modal>;
 }
 
+function nikiFechaComisionesArgentina(now = new Date()) {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone:'America/Argentina/Buenos_Aires', year:'numeric', month:'2-digit', day:'2-digit'
+  }).formatToParts(now);
+  const part = key => parts.find(p => p.type === key).value;
+  return `${part('year')}-${part('month')}-${part('day')}`;
+}
+
+function nikiEvaluarHorasComisionSemanal({diaMap, horasReales, horasMedicas, objetivo, hasta, hoy}) {
+  const horasTeoricas = [...diaMap.values()].reduce((sum, d) => sum + Number(d.plan || 0), 0);
+  const baseHorasPorcentaje = hoy > hasta ? 'reales' : 'teoricas';
+  const horasParaPorcentaje = baseHorasPorcentaje === 'reales'
+    ? Number(horasReales || 0) + Number(horasMedicas || 0) : horasTeoricas;
+  // Tolerancia total del corte terminado, nunca por día ni sobre la agenda teórica.
+  const toleranciaHorasPorcentaje = baseHorasPorcentaje === 'reales' ? 15 / 60 : 0;
+  const cumpleHorasPorcentaje = horasParaPorcentaje + toleranciaHorasPorcentaje + 1e-6 >= objetivo;
+  const toleranciaAplicada = cumpleHorasPorcentaje && horasParaPorcentaje + 1e-6 < objetivo;
+  return {horasTeoricas, baseHorasPorcentaje, horasParaPorcentaje,
+    toleranciaHorasPorcentaje, cumpleHorasPorcentaje, toleranciaAplicada};
+}
+
+function NikiControlHorasComisionSemanal({row}) {
+  // Los snapshots históricos se explican con los datos que guardaron al validarse.
+  if (!row || row.baseHorasPorcentaje == null) return null;
+  const fmt = value => `${Number(value || 0).toFixed(2).replace(/0$/, '').replace('.', ',')} h`;
+  const teoricas = row.baseHorasPorcentaje === 'teoricas';
+  return <div style={{background:'#fbf5f7',border:'1px solid #eadce2',borderRadius:11,padding:'11px 13px',fontSize:12,lineHeight:1.6}}>
+    <strong>Control de horas para el porcentaje semanal</strong>
+    <div>Agenda teórica: <strong>{fmt(row.horasTeoricas)}</strong> · Horas reales: <strong>{fmt(row.horas)}</strong> · Mínimo {row.weekend?'de fin de semana':'semanal'}: <strong>{fmt(row.objetivoPorcentaje)}</strong>.</div>
+    <div>Se evalúan <strong>{fmt(row.horasParaPorcentaje)} {teoricas?'teóricas':'reales computables'}</strong>. {teoricas?'La semana no terminó; se toma la agenda programada de todo el corte.':'La semana terminó; se toma la asistencia registrada.'}</div>
+    {Number(row.horasMedicas)>0&&<div>Las horas reales computables incluyen {fmt(row.horasMedicas)} de ausencias certificadas.</div>}
+    {!teoricas&&<div>Tolerancia total: <strong>15 minutos por semana</strong>{row.toleranciaAplicada?' · aplicada en este cálculo':''}. Las llegadas tarde se controlan por separado.</div>}
+    <div style={{color:row.cumpleHorasPorcentaje?'#47783b':'#a24b30',fontWeight:600}}>{row.cumpleHorasPorcentaje?'Cumple el mínimo de horas para el porcentaje normal.':'No alcanza el mínimo de horas para el porcentaje normal.'}</div>
+  </div>;
+}
+
 function ReporteComisionesSemanalOperativo({ data, setData, user, modalidad='quincenal' }) {
   const esSemanal=true;
   const hoy = new Date();
+  const fechaCalculoSemanal=nikiFechaComisionesArgentina();
   const [periodo,setPeriodo] = useState(fmtPeriodo(hoy));
   const [quincena,setQuincena] = useState('1');
   const [semana,setSemana]=useState('1');
@@ -14854,6 +14891,7 @@ function ReporteComisionesSemanalOperativo({ data, setData, user, modalidad='qui
       const effectiveDesde=ingresante?start:desde;
       const factor=ingresante?laborableCount(effectiveDesde,hasta)/Math.max(1,laborableCount(desde,hasta)):1;
       const objetivo=weekend?configured('horas_finde_dia',Number(config.horas_finde_dia??10)):configured(esSemanal?'horas_objetivo_semanales':'horas_quincenales',Number(config.horas_quincenales??72))*factor;
+      const objetivoPorcentaje=configured('horas_objetivo_semanales',Number(weekend?(config.horas_finde_dia??20):(config.horas_quincenales??36)))*(weekend?1:factor);
       const minimoFull=Number(weekend?(premium?config.minimo_finde_premium:config.minimo_finde_estandar):(premium?config.minimo_premium:config.minimo_estandar)||0);
       // "Fin de semana" es una modalidad de la manicura (users.solo_fin_de_semana),
       // no un filtro por dia de la semana. Se consideran TODAS sus jornadas
@@ -14872,7 +14910,9 @@ function ReporteComisionesSemanalOperativo({ data, setData, user, modalidad='qui
         // con las horas planificadas como alternativa si falta una de las dos marcas.
         const planDia=hRows.find(h=>h.fecha===a.fecha&&h.trabaja);
         if(a.estado==='presente'){
-          x.horas+=planDia?hoursOf(planDia.entrada,planDia.salida):hoursOf(a.entradaReal,a.salidaReal);
+          // Presente sin marcas confirma el horario programado en NikiOS.
+          // Si se informaron ambas marcas reales, esas horas tienen prioridad.
+          x.horas+=a.entradaReal&&a.salidaReal?hoursOf(a.entradaReal,a.salidaReal):(planDia?hoursOf(planDia.entrada,planDia.salida):0);
         }else if(a.estado==='tarde'){
           x.horas+=hoursOf(a.entradaReal||planDia?.entrada,a.salidaReal||planDia?.salida);
         }
@@ -14891,7 +14931,13 @@ function ReporteComisionesSemanalOperativo({ data, setData, user, modalidad='qui
       // no se vuelve a sumar a las horas reales ya registradas.
       const eligibleHours=hours+countedMedical;
       const hoursOk=weekend?finDates.every(d=>(diaMap.get(d)?.horas||0)+(falls.some(f=>f.fecha===d&&f.certificado)?(diaMap.get(d)?.plan||0):0)>=configured('horas_finde_dia',Number(config.horas_finde_dia??10))):eligibleHours+1e-6>=objetivo;
-      const penalized=late>=lateThreshold||pending.length>maxAbsences;
+      const controlHorasPorcentaje=nikiEvaluarHorasComisionSemanal({diaMap,horasReales:hours,
+        horasMedicas:countedMedical,objetivo:objetivoPorcentaje,hasta,hoy:fechaCalculoSemanal});
+      const motivosPorcentaje=[];
+      if(!controlHorasPorcentaje.cumpleHorasPorcentaje)motivosPorcentaje.push(`horas ${controlHorasPorcentaje.baseHorasPorcentaje==='reales'?'reales':'teóricas'} insuficientes (${Number(controlHorasPorcentaje.horasParaPorcentaje.toFixed(2))} / ${Number(objetivoPorcentaje.toFixed(2))} h)`);
+      if(late>=lateThreshold)motivosPorcentaje.push(`${late} llegadas tarde`);
+      if(pending.length>maxAbsences)motivosPorcentaje.push(`${pending.length} ausencia(s) sin recuperación confirmada`);
+      const penalized=motivosPorcentaje.length>0;
       const autoPct=penalized?reducedPct:normalPct;
       const manualPctRow=esSemanal ? (sandboxRead().porcentajes[`${principal}|${uid}`]||null) : pctOverrides.find(o=>Number(o.user_id)===uid&&o.periodo===keyCorte);
       const pct=manualPctRow?Number(manualPctRow.porcentaje):autoPct;
@@ -14941,10 +14987,10 @@ function ReporteComisionesSemanalOperativo({ data, setData, user, modalidad='qui
         minimo:detalleFinSemana.find(d=>d.fecha===fecha)?.complementoDia||0,
         esFinDeSemana:detalleFinSemana.some(d=>d.fecha===fecha),
       }));
-      result.push({conflictoLocales,todosLosDias,garantiaHasta,beneficioVigente,uid,nombre:persona.nombre||'Manicura',principal,localNombre:lMap.get(principal)?.nombre||'Sin local',localIds:matchedLocals,mode:mode?.modalidad||'semanal',zona,weekend,ventas:group.ventas,ventaTotal,ventaComision40,horas:hours,horasMedicas:countedMedical,horasElegibles:eligibleHours,horasRecuperadas:recoveredHours,objetivo,horasOk:hoursOk,late,falls,unexcused,pending,overrides,pct,autoPct,normalPct,reducedPct,porcentajePerfil,manualPctRow,penalized,ingresante,start,factor,minimoAplicable,minimoDiario:minimoFull,detalleFinSemana,minimoHabilitado,comision,complemento,ajustesGarantia,adelantos,total:comision+complemento+ajustesGarantia-adelantos,finDates,diaMap});
+      result.push({...controlHorasPorcentaje,objetivoPorcentaje,motivosPorcentaje,conflictoLocales,todosLosDias,garantiaHasta,beneficioVigente,uid,nombre:persona.nombre||'Manicura',principal,localNombre:lMap.get(principal)?.nombre||'Sin local',localIds:matchedLocals,mode:mode?.modalidad||'semanal',zona,weekend,ventas:group.ventas,ventaTotal,ventaComision40,horas:hours,horasMedicas:countedMedical,horasElegibles:eligibleHours,horasRecuperadas:recoveredHours,objetivo,horasOk:hoursOk,late,falls,unexcused,pending,overrides,pct,autoPct,normalPct,reducedPct,porcentajePerfil,manualPctRow,penalized,ingresante,start,factor,minimoAplicable,minimoDiario:minimoFull,detalleFinSemana,minimoHabilitado,comision,complemento,ajustesGarantia,adelantos,total:comision+complemento+ajustesGarantia-adelantos,finDates,diaMap});
     }
     return result.sort((a,b)=>a.nombre.localeCompare(b.nombre)||a.principal-b.principal);
-  },[snapshot,data.users,data.locales,data.manicuraHistorialLocales,data.usuarioHistorialLaboral,data.garantias,data.adelantos,savedOverrides,pctOverrides,config,personalConfigRows,localModes,desde,hasta,keyCorte,weeklySandboxRevision]);
+  },[snapshot,data.users,data.locales,data.manicuraHistorialLocales,data.usuarioHistorialLaboral,data.garantias,data.adelantos,savedOverrides,pctOverrides,config,personalConfigRows,localModes,desde,hasta,keyCorte,weeklySandboxRevision,fechaCalculoSemanal]);
   // Seguridad de visualización: el selector 'todas' nunca amplía el alcance del usuario.
   // En este reporte cada liquidación se atribuye a r.principal.
   const allowedLocalSet=new Set(allowedLocals.map(l=>Number(l.id)));
@@ -15114,7 +15160,7 @@ function ReporteComisionesSemanalOperativo({ data, setData, user, modalidad='qui
             <td style={{padding:'7px 8px'}}><div style={{display:'flex',gap:4,alignItems:'center',whiteSpace:'nowrap'}}><button type="button" title="Ver cálculo" onClick={()=>setDetalle(r)} style={{padding:'5px 7px',fontSize:11,border:'1px solid #eadde2',background:'#fbf5f7',borderRadius:7,cursor:'pointer',color:'#72243e'}}>Cálculo</button><button type="button" title="Servicios" onClick={()=>{setVentasModal({uid:r.uid,nombre:r.nombre});setVentasOrden({col:'fecha',asc:true});}} style={{padding:'5px 7px',fontSize:11,border:'1px solid #eadde2',background:'#fbf5f7',borderRadius:7,cursor:'pointer',color:'#72243e'}}>Servicios</button>{r.unexcused.length>0&&<button type="button" title="Editar recuperaciones" onClick={()=>setRecoveryList(r)} style={{padding:'5px 7px',fontSize:11,border:'1px solid #eadde2',background:'#fbf5f7',borderRadius:7,cursor:'pointer',color:'#72243e'}}>Aus. {r.pending.length}</button>}</div></td>
           </tr>;})}</tbody></table><div style={{margin:'8px 12px 0',fontSize:11,color:'#46762b'}}>✓ Mín.: incluye complemento diario cuando corresponde. Vigencia del beneficio en «Cálculo»; los beneficios vencidos no se aplican.</div><p style={{margin:'8px 13px',fontSize:11,color:'#876577'}}>La comisión se muestra directamente al porcentaje aplicable. El total incluye, cuando corresponde, el complemento hasta el mínimo garantizado; la vigencia del beneficio se informa en la fila destacada. Los controles de asistencia y recuperación siguen disponibles en «Control semanal».</p></div>
       </div>}
-      {canManage&&quincenalTab==='control'&&<div style={{...cardStyle,padding:0,overflow:'hidden'}}><div style={{padding:'13px 16px',background:'#fbf5f7'}}><strong style={{color:'#72243e'}}>Control de horas, asistencia y recuperaciones</strong></div><div style={{overflowX:'auto'}}><table style={{width:'100%',borderCollapse:'collapse',fontSize:12}}><thead><tr style={{background:'#f8eff2'}}>{['Manicura','Horas computables','Objetivo','Tardanzas','Ausencias pendientes','% aplicado','Acciones'].map(t=><th key={t} style={{padding:10,textAlign:'left'}}>{t}</th>)}</tr></thead><tbody>{shown.map(r=><tr key={`${r.principal}-${r.uid}`} style={{borderBottom:'1px solid #eee'}}><td style={{padding:10,fontWeight:700}}>{r.nombre}</td><td style={{padding:10}}>{r.weekend?`${r.detalleFinSemana.filter(d=>d.cumpleHoras).length} de ${r.finDates.length} jornadas válidas`:fmtH(r.horasElegibles)}</td><td style={{padding:10}}>{r.weekend?`${fmtH(Number(config.horas_finde_dia??10))} por jornada`:fmtH(r.objetivo)}</td><td style={{padding:10}}>{r.late}</td><td style={{padding:10}}>{r.pending.length}</td><td style={{padding:10}}>{r.pct}%</td><td style={{padding:10}}><div style={{display:'flex',gap:5,flexWrap:'wrap'}}><Btn size='sm' variant='secondary' onClick={()=>setDetalle(r)}>Detalle</Btn><Btn size='sm' variant='secondary' onClick={()=>editPct(r)} disabled={r.congelada}>Editar %</Btn>{r.unexcused.length>0&&<Btn size='sm' variant='secondary' onClick={()=>setRecoveryList(r)}>Recuperaciones</Btn>}</div></td></tr>)}</tbody></table></div></div>}
+      {canManage&&quincenalTab==='control'&&<div style={{...cardStyle,padding:0,overflow:'hidden'}}><div style={{padding:'13px 16px',background:'#fbf5f7'}}><strong style={{color:'#72243e'}}>Control de horas, asistencia y recuperaciones</strong></div><div style={{overflowX:'auto'}}><table style={{width:'100%',borderCollapse:'collapse',fontSize:12}}><thead><tr style={{background:'#f8eff2'}}>{['Manicura','Horas computables','Objetivo','Tardanzas','Ausencias pendientes','% aplicado','Acciones'].map(t=><th key={t} style={{padding:10,textAlign:'left'}}>{t}</th>)}</tr></thead><tbody>{shown.map(r=><tr key={`${r.principal}-${r.uid}`} style={{borderBottom:'1px solid #eee'}}><td style={{padding:10,fontWeight:700}}>{r.nombre}</td><td style={{padding:10}}>{fmtH(r.horasParaPorcentaje??r.horasElegibles)}<div style={{fontSize:10,color:'#876577'}}>{r.baseHorasPorcentaje==='teoricas'?'Agenda teórica':r.baseHorasPorcentaje==='reales'?'Asistencia real':'Snapshot validado'}</div></td><td style={{padding:10}}>{fmtH(r.objetivoPorcentaje??r.objetivo)}</td><td style={{padding:10}}>{r.late}</td><td style={{padding:10}}>{r.pending.length}</td><td style={{padding:10}}>{r.pct}%</td><td style={{padding:10}}><div style={{display:'flex',gap:5,flexWrap:'wrap'}}><Btn size='sm' variant='secondary' onClick={()=>setDetalle(r)}>Detalle</Btn><Btn size='sm' variant='secondary' onClick={()=>editPct(r)} disabled={r.congelada}>Editar %</Btn>{r.unexcused.length>0&&<Btn size='sm' variant='secondary' onClick={()=>setRecoveryList(r)}>Recuperaciones</Btn>}</div></td></tr>)}</tbody></table></div></div>}
       {canManage&&quincenalTab==='movimientos'&&<div style={cardStyle}><h3 style={{marginTop:0,color:'#72243e'}}>Movimientos y ajustes</h3><p style={{fontSize:12,color:'#876577'}}>Garantías y adelantos aplicados al corte, con acceso a los servicios y explicaciones individuales.</p><div style={{overflowX:'auto'}}><table style={{width:'100%',borderCollapse:'collapse',fontSize:12}}><thead><tr>{['Manicura','Garantías (+/-)','Adelantos descontados','Complemento mínimo','Total estimado','Detalle'].map(t=><th key={t} style={{padding:10,textAlign:'left',borderBottom:'1px solid #eee'}}>{t}</th>)}</tr></thead><tbody>{shown.map(r=><tr key={`${r.principal}-${r.uid}`} style={{borderBottom:'1px solid #eee'}}><td style={{padding:10,fontWeight:700}}>{r.nombre}</td><td style={{padding:10}}>{fmtMoney(r.ajustesGarantia)}</td><td style={{padding:10}}>{fmtMoney(r.adelantos)}</td><td style={{padding:10}}>{fmtMoney(r.complemento)}</td><td style={{padding:10,fontWeight:700}}>{fmtMoney(r.total)}</td><td style={{padding:10}}><Btn size='sm' variant='secondary' onClick={()=>setDetalle(r)}>Entender pago</Btn></td></tr>)}</tbody></table></div></div>}
       {canManage&&canManage&&quincenalTab==='pagos'&&<div style={cardStyle}>
         <div style={{display:'flex',justifyContent:'space-between',alignItems:'center',gap:10,flexWrap:'wrap'}}>
@@ -15142,7 +15188,7 @@ function ReporteComisionesSemanalOperativo({ data, setData, user, modalidad='qui
       {canManage&&quincenalTab==='servicios'&&<div style={cardStyle}><div style={{display:'flex',justifyContent:'space-between',gap:8,flexWrap:'wrap',alignItems:'center'}}><h3 style={{margin:0,color:'#72243e'}}>Servicios y comisiones · Todas las manicuras</h3><Btn size='sm' variant='secondary' onClick={()=>{setVentasModal({uid:null,nombre:'Todas las manicuras'});setVentasOrden({col:'fecha',asc:true});}}>Abrir tabla en popup</Btn></div><p style={{fontSize:12,color:'#876577'}}>{detalleVentas.length} prestaciones del corte. Agrupá por varias columnas, ordená y consultá subtotales por grupo.</p><NikiQuincenalGridServicios rows={detalleVentas} /></div>}
       {esManicura&&<div style={{display:'grid',gap:12}}>{shown.map(r=><div key={`${r.principal}-${r.uid}`} style={cardStyle}>
         <div style={{display:'flex',justifyContent:'space-between',gap:12,flexWrap:'wrap',alignItems:'center'}}><div><div style={{fontSize:17,fontWeight:850,color:'#572c3d'}}>{r.nombre}</div><div style={{fontSize:12,color:'#947f87',marginTop:3}}>{r.localNombre} · {r.weekend?'Solo fines de semana':'Jornada habitual'} · {r.mode==='quincenal'?'Quincenal habilitada':'Liquidación semanal'}</div></div><div style={{textAlign:'right'}}><div style={{fontSize:11,color:'#836575'}}>TOTAL ESTIMADO</div><div style={{fontSize:25,fontWeight:850,color:'#72243e'}}>{fmtMoney(r.total)}</div></div></div>
-        <div style={{display:'flex',gap:8,flexWrap:'wrap',marginTop:12}}>{tag(`${r.pct}% de comisión`,!r.penalized)}{tag(r.weekend?`${r.detalleFinSemana.filter(d=>d.cumpleHoras).length}/${r.finDates.length} jornadas con horas cumplidas`:`${fmtH(r.horasElegibles)} / ${fmtH(r.objetivo)}`,r.horasOk)}{tag(`${r.late} tardanza(s)`,r.late<Number(config.tardanzas_penalizacion||2))}{tag(`${r.pending.length} ausencia(s) sin recuperar`,!r.pending.length)}{r.ingresante&&tag(`Ingreso ${r.start.slice(8,10)}/${r.start.slice(5,7)} · mínimo proporcional`,true)}</div>
+        <div style={{display:'flex',gap:8,flexWrap:'wrap',marginTop:12}}>{tag(`${r.pct}% de comisión`,!r.penalized)}{tag(`${fmtH(r.horasParaPorcentaje??r.horasElegibles)} / ${fmtH(r.objetivoPorcentaje??r.objetivo)}`,r.cumpleHorasPorcentaje??r.horasOk)}{tag(`${r.late} tardanza(s)`,r.late<Number(config.tardanzas_penalizacion||2))}{tag(`${r.pending.length} ausencia(s) sin recuperar`,!r.pending.length)}{r.ingresante&&tag(`Ingreso ${r.start.slice(8,10)}/${r.start.slice(5,7)} · mínimo proporcional`,true)}</div>
         <div style={{display:'grid',gridTemplateColumns:'repeat(auto-fit,minmax(140px,1fr))',gap:10,marginTop:14}}>{[['Comisión por ventas',r.comision],['Complemento mínimo',r.complemento],['Garantías',r.ajustesGarantia],['Adelantos',-r.adelantos]].map(([t,v])=><div key={t} style={{padding:'12px 13px',background:'#f9f5f7',borderRadius:12}}><div style={{fontSize:11,color:'#886c78'}}>{t}</div><div style={{fontSize:18,fontWeight:800,color:v<0?'#b54e43':'#6c354a',marginTop:5}}>{fmtMoney(v)}</div></div>)}</div>
         <div style={{display:'flex',gap:8,flexWrap:'wrap',marginTop:14}}><Btn size='sm' onClick={()=>setDetalle(r)}>ⓘ Entender este pago</Btn><Btn size='sm' variant='secondary' onClick={()=>setExpanded(s=>({...s,[`${r.principal}|${r.uid}`]:!s[`${r.principal}|${r.uid}`]}))}>{expanded[`${r.principal}|${r.uid}`]?'Ocultar ventas':'Ver ventas y movimientos'} ↗</Btn>{r.unexcused.map(a=><Btn key={a.fecha} size='sm' variant='secondary' onClick={()=>{const o=r.overrides.find(x=>x.fecha_ausencia===a.fecha);setOverrideEdit({uid:r.uid,localId:r.principal,nombre:r.nombre,fecha:a.fecha,recuperada:o?.recuperada||false,horas:o?.horas_recuperadas||0,detalle:o?.detalle||''});}}>✎ Recuperación {parseDateLabel(a.fecha)}</Btn>)}</div>
         {expanded[`${r.principal}|${r.uid}`]&&<div style={{overflowX:'auto',marginTop:12}}><table style={{width:'100%',borderCollapse:'collapse',fontSize:12}}><thead><tr>{['Fecha','Servicio','Cliente','Comisión origen 40%','Comisión aplicada'].map(t=><th key={t} style={{textAlign:'left',padding:8,borderBottom:'1px solid #ddd'}}>{t}</th>)}</tr></thead><tbody>{r.ventas.map((v,i)=><tr key={v.id||i}>{[v.fechaPago,v.servicio||'-',v.cliente||'-',fmtMoney(v.comision),fmtMoney(Number(v.comision||0)*r.pct/40)].map((v,j)=><td key={j} style={{padding:8,borderBottom:'1px solid #eee'}}>{v}</td>)}</tr>)}</tbody></table></div>}
@@ -15159,11 +15205,12 @@ function ReporteComisionesSemanalOperativo({ data, setData, user, modalidad='qui
     {reabrirEdit&&<NikiReabrirComisionConfirmacion row={reabrirEdit.r} pagado={totalPagado(reabrirEdit.r.liquidacionId)} busy={pagoBusy} onClose={()=>setReabrirEdit(null)} onConfirm={()=>esSemanal?ejecutarSemanalLocal('reopen',reabrirEdit.r,{confirmar_eliminar_pago:true}):void ejecutarPago('reopen',reabrirEdit.r,{confirmar_eliminar_pago:true})}/>}
     {ventasModal&&<Modal title={`Detalle de servicios y comisiones · ${ventasModal.nombre}`} onClose={()=>setVentasModal(null)} width={1150}><div style={{display:'grid',gap:10}}><p style={{margin:0,fontSize:12,color:'#876577'}}>{desde} al {hasta} · {detalleVentas.length} prestaciones · Ordená tocando un encabezado.</p><div style={{maxHeight:'65vh',overflowY:'auto'}}><NikiQuincenalGridServicios key={String(ventasModal.uid||'all')} rows={detalleVentas} compacto /></div><div style={{display:'flex',justifyContent:'flex-end'}}><Btn variant='secondary' onClick={()=>setVentasModal(null)}>Cerrar</Btn></div></div></Modal>}
     {detalle&&<Modal title={`Cómo se calculó · ${detalle.nombre}`} onClose={()=>setDetalle(null)} width={740}><div style={{display:'grid',gap:12,fontSize:13,lineHeight:1.6}}><div style={{background:'#f7edf1',padding:18,borderRadius:16}}><div style={{fontSize:12,color:'#826071'}}>PAGO ESTIMADO · {desde} al {hasta}</div><div style={{fontSize:12,color:'#75505f',marginTop:5}}>📅 Fecha prevista de cobro: <strong>{parseDateLabel(nikiFechaPrevistaCobro({modalidad:esSemanal?'semanal':'quincenal',desde,hasta,userId:detalle.uid,localId:detalle.principal,horarios:data.horarios,asistencias:data.asistencias}).fecha)}</strong></div><div style={{fontSize:30,color:'#72243e',fontWeight:850}}>{fmtMoney(detalle.total)}</div></div>
-      <div style={cardStyle}><strong>① Comisión sobre ventas</strong><p>Se tomaron {detalle.ventas.length} prestaciones. La comisión de origen equivale a {fmtMoney(detalle.ventaComision40)} al 40%. Se aplica el {detalle.pct}%{detalle.manualPctRow?" (ajuste manual autorizado)":""} y corresponde {fmtMoney(detalle.comision)}.</p>{detalle.manualPctRow&&<p style={{color:'#80516b'}}>Porcentaje modificado manualmente. Motivo: {detalle.manualPctRow.motivo||'Sin detalle'}.</p>}{detalle.penalized?<p style={{color:'#a24b30'}}>El criterio automático establece el 35% por {detalle.late>=Number(config.tardanzas_penalizacion||2)?`${detalle.late} llegadas tarde`:''}{detalle.late>=Number(config.tardanzas_penalizacion||2)&&detalle.pending.length?' y ':''}{detalle.pending.length?`${detalle.pending.length} ausencia(s) injustificada(s) sin recuperación confirmada`:''}.</p>:<p style={{color:'#47783b'}}>No registra penalizaciones pendientes. El porcentaje automático es {detalle.autoPct}%.</p>}</div>
+      <div style={cardStyle}><strong>① Comisión sobre ventas</strong><p>Se tomaron {detalle.ventas.length} prestaciones. La comisión de origen equivale a {fmtMoney(detalle.ventaComision40)} al 40%. Se aplica el {detalle.pct}%{detalle.manualPctRow?" (ajuste manual autorizado)":""} y corresponde {fmtMoney(detalle.comision)}.</p>{detalle.manualPctRow&&<p style={{color:'#80516b'}}>Porcentaje modificado manualmente. Motivo: {detalle.manualPctRow.motivo||'Sin detalle'}.</p>}<p style={{color:detalle.penalized?'#a24b30':'#47783b'}}>El porcentaje automático es {detalle.autoPct}%. {detalle.motivosPorcentaje?.length?`Se aplica el porcentaje reducido por ${detalle.motivosPorcentaje.join('; ')}.`:detalle.penalized?'Corresponde a las condiciones de asistencia registradas en el cálculo.':'Cumple las condiciones evaluadas para el porcentaje normal.'}</p></div>
+      <NikiControlHorasComisionSemanal row={detalle}/>
       {canManage&&!esSemanal&&detalle.unexcused.length>0&&<div><Btn size='sm' variant='secondary' onClick={()=>{setRecoveryList(detalle);setDetalle(null);}}>✎ Gestionar ausencias y recuperaciones ({detalle.unexcused.length})</Btn></div>}
       <div style={cardStyle}>
         <strong>Desglose diario de comisiones</strong>
-        <p style={{margin:'6px 0 10px',fontSize:12,color:'#715767'}}>Prestaciones de la quincena, agrupadas por fecha. Los mínimos y otros movimientos se explican por separado.</p>
+        <p style={{margin:'6px 0 10px',fontSize:12,color:'#715767'}}>Prestaciones de la semana, agrupadas por fecha. Los mínimos y otros movimientos se explican por separado.</p>
         <div style={{overflowX:'auto'}}>
           <table style={{width:'100%',borderCollapse:'collapse',fontSize:12}}>
             <thead><tr>{['Fecha','Horas registradas','Comisión del día'].map((x,i)=><th key={x} style={{padding:'8px 9px',textAlign:i===0?'left':'right',borderBottom:'1px solid #eadce2'}}>{x}</th>)}</tr></thead>
@@ -15172,7 +15219,7 @@ function ReporteComisionesSemanalOperativo({ data, setData, user, modalidad='qui
           </table>
         </div>
       </div>
-      <div style={cardStyle}><strong>② Horas y ausencias</strong><p>Horas efectivamente registradas en la quincena: {fmtH(detalle.horas)}. Horas de ausencias certificadas computables: {fmtH(detalle.horasMedicas)}. {detalle.weekend?'El objetivo de fin de semana se comprueba por jornada en el detalle inferior; las horas totales no se comparan contra una exigencia diaria.':`Total evaluado: ${fmtH(detalle.horasElegibles)} sobre objetivo quincenal de ${fmtH(detalle.objetivo)}.`}</p><p>Ausencias sin certificado: {detalle.unexcused.length}. Recuperadas y confirmadas: {detalle.unexcused.length-detalle.pending.length}. Todavía pendientes: {detalle.pending.length}. Las horas recuperadas declaradas ({fmtH(detalle.horasRecuperadas)}) se registran como justificación y no se suman otra vez al registro horario.</p>{detalle.ingresante&&<p style={{color:'#725060'}}>Ingresó el {detalle.start}. La quincena se prorratea por {Math.round(detalle.factor*100)}% de los días laborables (excluyendo domingos, Año Nuevo, 1 de mayo y Navidad): el objetivo horario y el mínimo se reducen solo por ingreso, no por inasistencias.</p>}</div>
+      <div style={cardStyle}><strong>② Asistencia y recuperaciones</strong><p>Ausencias sin certificado: {detalle.unexcused.length}. Recuperadas y confirmadas: {detalle.unexcused.length-detalle.pending.length}. Todavía pendientes: {detalle.pending.length}. Las horas recuperadas declaradas ({fmtH(detalle.horasRecuperadas)}) se registran como justificación y no se suman otra vez al registro horario.</p>{detalle.ingresante&&<p style={{color:'#725060'}}>Ingresó el {detalle.start}. Se conserva el prorrateo vigente por ingreso: {Math.round(detalle.factor*100)}% de los días laborables del corte.</p>}</div>
       <div style={{...cardStyle,background:'#fbf7f9'}}>
         <strong>③ Mínimo garantizado, ajustes y descuentos</strong>
         {detalle.weekend?<>
@@ -17995,7 +18042,7 @@ function nikiCargarResultadoGestion(actor,data,desde,hasta,ids,{force=false}={})
 }
 
 
-function nikiCalcularCostoSemanal({snapshot,data,savedOverrides=[],pctOverrides=[],config,personalConfigRows=[],localModes=[],desde,hasta,keyCorte,esSemanal=true,weeklyPilotData={porcentajes:{},recuperaciones:[]}}) {
+function nikiCalcularCostoSemanal({snapshot,data,savedOverrides=[],pctOverrides=[],config,personalConfigRows=[],localModes=[],desde,hasta,keyCorte,esSemanal=true,weeklyPilotData={porcentajes:{},recuperaciones:[]},fechaCalculoSemanal=nikiFechaComisionesArgentina()}) {
   const sandboxRead=()=>weeklyPilotData;
   const laborableCount=(a,b)=>{
     if(!a||!b||a>b)return 0;
@@ -18064,6 +18111,7 @@ function nikiCalcularCostoSemanal({snapshot,data,savedOverrides=[],pctOverrides=
       const effectiveDesde=ingresante?start:desde;
       const factor=ingresante?laborableCount(effectiveDesde,hasta)/Math.max(1,laborableCount(desde,hasta)):1;
       const objetivo=weekend?configured('horas_finde_dia',Number(config.horas_finde_dia??10)):configured(esSemanal?'horas_objetivo_semanales':'horas_quincenales',Number(config.horas_quincenales??72))*factor;
+      const objetivoPorcentaje=configured('horas_objetivo_semanales',Number(weekend?(config.horas_finde_dia??20):(config.horas_quincenales??36)))*(weekend?1:factor);
       const minimoFull=Number(weekend?(premium?config.minimo_finde_premium:config.minimo_finde_estandar):(premium?config.minimo_premium:config.minimo_estandar)||0);
       // "Fin de semana" es una modalidad de la manicura (users.solo_fin_de_semana),
       // no un filtro por dia de la semana. Se consideran TODAS sus jornadas
@@ -18082,7 +18130,9 @@ function nikiCalcularCostoSemanal({snapshot,data,savedOverrides=[],pctOverrides=
         // con las horas planificadas como alternativa si falta una de las dos marcas.
         const planDia=hRows.find(h=>h.fecha===a.fecha&&h.trabaja);
         if(a.estado==='presente'){
-          x.horas+=planDia?hoursOf(planDia.entrada,planDia.salida):hoursOf(a.entradaReal,a.salidaReal);
+          // Presente sin marcas confirma el horario programado en NikiOS.
+          // Si se informaron ambas marcas reales, esas horas tienen prioridad.
+          x.horas+=a.entradaReal&&a.salidaReal?hoursOf(a.entradaReal,a.salidaReal):(planDia?hoursOf(planDia.entrada,planDia.salida):0);
         }else if(a.estado==='tarde'){
           x.horas+=hoursOf(a.entradaReal||planDia?.entrada,a.salidaReal||planDia?.salida);
         }
@@ -18101,7 +18151,13 @@ function nikiCalcularCostoSemanal({snapshot,data,savedOverrides=[],pctOverrides=
       // no se vuelve a sumar a las horas reales ya registradas.
       const eligibleHours=hours+countedMedical;
       const hoursOk=weekend?finDates.every(d=>(diaMap.get(d)?.horas||0)+(falls.some(f=>f.fecha===d&&f.certificado)?(diaMap.get(d)?.plan||0):0)>=configured('horas_finde_dia',Number(config.horas_finde_dia??10))):eligibleHours+1e-6>=objetivo;
-      const penalized=late>=lateThreshold||pending.length>maxAbsences;
+      const controlHorasPorcentaje=nikiEvaluarHorasComisionSemanal({diaMap,horasReales:hours,
+        horasMedicas:countedMedical,objetivo:objetivoPorcentaje,hasta,hoy:fechaCalculoSemanal});
+      const motivosPorcentaje=[];
+      if(!controlHorasPorcentaje.cumpleHorasPorcentaje)motivosPorcentaje.push(`horas ${controlHorasPorcentaje.baseHorasPorcentaje==='reales'?'reales':'teóricas'} insuficientes (${Number(controlHorasPorcentaje.horasParaPorcentaje.toFixed(2))} / ${Number(objetivoPorcentaje.toFixed(2))} h)`);
+      if(late>=lateThreshold)motivosPorcentaje.push(`${late} llegadas tarde`);
+      if(pending.length>maxAbsences)motivosPorcentaje.push(`${pending.length} ausencia(s) sin recuperación confirmada`);
+      const penalized=motivosPorcentaje.length>0;
       const autoPct=penalized?reducedPct:normalPct;
       const manualPctRow=esSemanal ? (sandboxRead().porcentajes[`${principal}|${uid}`]||null) : pctOverrides.find(o=>Number(o.user_id)===uid&&o.periodo===keyCorte);
       const pct=manualPctRow?Number(manualPctRow.porcentaje):autoPct;
@@ -18151,7 +18207,7 @@ function nikiCalcularCostoSemanal({snapshot,data,savedOverrides=[],pctOverrides=
         minimo:detalleFinSemana.find(d=>d.fecha===fecha)?.complementoDia||0,
         esFinDeSemana:detalleFinSemana.some(d=>d.fecha===fecha),
       }));
-      result.push({conflictoLocales,todosLosDias,garantiaHasta,beneficioVigente,uid,nombre:persona.nombre||'Manicura',principal,localNombre:lMap.get(principal)?.nombre||'Sin local',localIds:matchedLocals,mode:mode?.modalidad||'semanal',zona,weekend,ventas:group.ventas,ventaTotal,ventaComision40,horas:hours,horasMedicas:countedMedical,horasElegibles:eligibleHours,horasRecuperadas:recoveredHours,objetivo,horasOk:hoursOk,late,falls,unexcused,pending,overrides,pct,autoPct,normalPct,reducedPct,porcentajePerfil,manualPctRow,penalized,ingresante,start,factor,minimoAplicable,minimoDiario:minimoFull,detalleFinSemana,minimoHabilitado,comision,complemento,ajustesGarantia,adelantos,total:comision+complemento+ajustesGarantia-adelantos,finDates,diaMap});
+      result.push({...controlHorasPorcentaje,objetivoPorcentaje,motivosPorcentaje,conflictoLocales,todosLosDias,garantiaHasta,beneficioVigente,uid,nombre:persona.nombre||'Manicura',principal,localNombre:lMap.get(principal)?.nombre||'Sin local',localIds:matchedLocals,mode:mode?.modalidad||'semanal',zona,weekend,ventas:group.ventas,ventaTotal,ventaComision40,horas:hours,horasMedicas:countedMedical,horasElegibles:eligibleHours,horasRecuperadas:recoveredHours,objetivo,horasOk:hoursOk,late,falls,unexcused,pending,overrides,pct,autoPct,normalPct,reducedPct,porcentajePerfil,manualPctRow,penalized,ingresante,start,factor,minimoAplicable,minimoDiario:minimoFull,detalleFinSemana,minimoHabilitado,comision,complemento,ajustesGarantia,adelantos,total:comision+complemento+ajustesGarantia-adelantos,finDates,diaMap});
     }
     return result.sort((a,b)=>a.nombre.localeCompare(b.nombre)||a.principal-b.principal);
 }
@@ -20465,7 +20521,7 @@ function nikiMisComisionesConAjustes(result,periodo,hoy,user,localFiltro='todos'
       const percentages=Object.fromEntries(weekPct.map(x=>[`${x.local_id}|${uid}`,x]));
       const calculator=weekly?nikiCalcularCostoSemanal:nikiCalcularCostoQuincenal;
       calculated.set(key,calculator({snapshot:{ventas,horarios,asistencias},data,config,personalConfigRows:remote.excepciones||[],localModes:modes,
-        desde:p.desde,hasta:p.hasta,keyCorte:periodKey,esSemanal:weekly,
+        desde:p.desde,hasta:p.hasta,keyCorte:periodKey,esSemanal:weekly,...(weekly?{fechaCalculoSemanal:hoy}:{}),
         weeklyPilotData:{porcentajes:percentages,recuperaciones:weekRec},pctOverrides:remote.porcentajes||[],savedOverrides:remote.recuperaciones||[]}));
     }
     const candidates=calculated.get(key),r=p.modalidad==='quincenal'?candidates[0]:candidates.find(r=>Number(r.principal)===p.localId);
@@ -20559,10 +20615,11 @@ function NikiMisComisiones({ user, data, setData }) {
     const aids=(result?.asistencias||[]).filter(x=>Number(x.local_id)===Number(p.localId)&&String(x.fecha)>=p.desde&&String(x.fecha)<=p.hasta);
     const hrs=(result?.horarios||[]).filter(x=>Number(x.local_id)===Number(p.localId)&&String(x.fecha)>=p.desde&&String(x.fecha)<=p.hasta&&x.trabaja!==false);
     const duration=(a,b)=>{const t=x=>{const m=String(x||'').match(/^(\d{1,2}):(\d{2})/);return m?Number(m[1])*60+Number(m[2]):null;};const start=t(a),end=t(b);return start==null||end==null?0:Math.max(0,end-start)/60;};
-    const horas=hrs.reduce((v,x)=>v+duration(x.entrada,x.salida),0);
+    const calculoSemanal=p.modalidad==='semanal'?p.calculo:null;
+    const horas=calculoSemanal?.horasTeoricas??hrs.reduce((v,x)=>v+duration(x.entrada,x.salida),0);
     // Misma regla que el reporte operativo de asistencia:
     // presente: cumple el horario programado; tarde: horario real con respaldo del programado.
-    const reales=aids.reduce((total,a)=>{
+    const reales=calculoSemanal?.horas??aids.reduce((total,a)=>{
       const h=hrs.find(x=>x.fecha===a.fecha);
       const estado=String(a.estado||'').toLowerCase();
       if(estado==='presente') return total+duration(h?.entrada||a.entrada_real,h?.salida||a.salida_real);
@@ -20577,6 +20634,7 @@ function NikiMisComisiones({ user, data, setData }) {
     return <div style={{display:'grid',gap:9}}>
       <div style={{background:ui.pale,padding:12,borderRadius:11,fontSize:12}}><strong>① Prestaciones y precios históricos</strong><p style={{margin:'6px 0 0'}}>Servicios: <b>{p.services.length}</b> · Venta computable: <b>{missing.length?'Datos pendientes':fmtMoney(serviceSum)}</b>. El valor proviene de la lista de precios vigente por fecha, no necesariamente de lo cobrado.</p>{missing.length>0&&<div style={{color:'#a45d24',marginTop:6}}>Faltan datos de {missing.length} prestación(es). No corresponde mostrar $0 como importe definitivo.</div>}</div>
       <div style={{background:ui.pale,padding:12,borderRadius:11,fontSize:12}}><strong>② Porcentaje aplicable</strong><p style={{margin:'6px 0 0'}}>Porcentaje aplicado: {p.calculo?.pct??'—'} %. Se usan las mismas reglas de asistencia, recuperaciones y ajustes del reporte de liquidaciones.</p></div>
+      {calculoSemanal&&<NikiControlHorasComisionSemanal row={calculoSemanal}/>}
       <div style={{background:ui.pale,padding:12,borderRadius:11,fontSize:12}}><strong>③ Horarios y asistencia</strong><p style={{margin:'6px 0 0'}}>Horas programadas registradas: <b>{horas.toFixed(1)} h</b> · Horas completadas: <b>{reales.toFixed(1)} h</b>{enCurso.length>0&&<> · Jornadas con entrada y sin salida: <b>{enCurso.length}</b> (en curso, horas pendientes de cierre)</>} · Tardanzas detectables: <b>{tardanzas.length}</b> · Ausencias registradas: <b>{ausencias.length}</b>.</p><p style={{fontSize:11,margin:'7px 0 0',color:ui.muted}}>Las recuperaciones y los motivos de ausencia se confirman en el cálculo administrativo, no se infieren automáticamente de estas marcaciones.</p></div>
       <div style={{background:ui.pale,padding:12,borderRadius:11,fontSize:12}}><strong>④ Mínimo, garantías y adelantos</strong><p style={{margin:'6px 0 0'}}>Se incluyen los movimientos registrados del período. Las cuotas se descuentan por su fecha de descuento y las garantías pueden sumar o restar comisión.</p></div>
       {p.formula&&formula(p.formula,false)}
